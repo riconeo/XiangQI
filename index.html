@@ -1,0 +1,747 @@
+I'll write the complete file out and give it to you as a download.
+
+```html
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Xiangqi — Chinese Chess</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: #1a1512; color: #e8dcc8;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    display: flex; flex-direction: column; align-items: center;
+    min-height: 100vh; padding: 16px; gap: 14px;
+    -webkit-user-select: none; user-select: none;
+  }
+  h1 { font-size: 20px; font-weight: 600; letter-spacing: 2px; color: #d4b483; }
+  #status { font-size: 15px; min-height: 22px; text-align: center; color: #f0e4cc; font-weight: 500; }
+  #status.red { color: #ff8a7a; }
+  #status.black { color: #9fc6ff; }
+  canvas { border-radius: 6px; box-shadow: 0 12px 40px rgba(0,0,0,.65); touch-action: none; cursor: pointer; max-width: 96vw; height: auto; display: block; }
+  #controls { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; }
+  button {
+    background: #2c2520; color: #e8dcc8; border: 1px solid #4a3f36;
+    padding: 9px 16px; border-radius: 6px; font-size: 14px; cursor: pointer;
+    font-family: inherit; transition: background .15s, border-color .15s;
+  }
+  button:hover { background: #3a3029; border-color: #6b5a4a; }
+  button.active { background: #6b4a2a; border-color: #d4b483; color: #fff; }
+  #log {
+    width: min(560px, 96vw); height: 68px; overflow-y: auto;
+    font-size: 12.5px; font-family: ui-monospace, monospace;
+    background: #12100e; border: 1px solid #332b25; border-radius: 6px;
+    padding: 8px 10px; color: #a89880; line-height: 1.55;
+  }
+</style>
+</head>
+<body>
+
+<h1>象 棋 &nbsp;XIANGQI</h1>
+<div id="status">Red to move</div>
+<canvas id="board"></canvas>
+
+<div id="controls">
+  <button id="mode1">1 Player</button>
+  <button id="mode2" class="active">2 Players</button>
+  <button id="undo">Undo</button>
+  <button id="newgame">New Game</button>
+  <button id="flip">Flip Board</button>
+</div>
+
+<div id="log"></div>
+
+<script>
+(() => {
+"use strict";
+
+const COLS = 9, ROWS = 10;
+const RED = "r", BLACK = "b";
+
+const INITIAL = [
+  ["bR","bH","bE","bA","bK","bA","bE","bH","bR"],
+  [null,null,null,null,null,null,null,null,null],
+  [null,"bC",null,null,null,null,null,"bC",null],
+  ["bS",null,"bS",null,"bS",null,"bS",null,"bS"],
+  [null,null,null,null,null,null,null,null,null],
+  [null,null,null,null,null,null,null,null,null],
+  ["rS",null,"rS",null,"rS",null,"rS",null,"rS"],
+  [null,"rC",null,null,null,null,null,"rC",null],
+  [null,null,null,null,null,null,null,null,null],
+  ["rR","rH","rE","rA","rK","rA","rE","rH","rR"]
+];
+
+const GLYPH = {
+  rK:"帥", rA:"仕", rE:"相", rH:"傌", rR:"俥", rC:"炮", rS:"兵",
+  bK:"將", bA:"士", bE:"象", bH:"馬", bR:"車", bC:"砲", bS:"卒"
+};
+
+const CELL = 60, MARGIN = 46, R = 26;
+const W = MARGIN * 2 + CELL * (COLS - 1);
+const H = MARGIN * 2 + CELL * (ROWS - 1);
+const px = c => MARGIN + c * CELL;
+const py = r => MARGIN + r * CELL;
+
+const state = {
+  board: [], turn: RED, selected: null, moves: [], history: [],
+  mode: 2, humanSide: RED, flipped: false, over: false,
+  lastMove: null, anim: null
+};
+
+function cloneBoard(b) {
+  return b.map(row => row.map(p => p ? { side: p.side, type: p.type } : null));
+}
+
+function freshBoard() {
+  return INITIAL.map(row => row.map(code => {
+    if (!code) return null;
+    return { side: code[0], type: code[1] };
+  }));
+}
+
+function resetGame() {
+  clearTimeout(aiTimer);
+  state.board = freshBoard();
+  state.turn = RED;
+  state.selected = null;
+  state.moves = [];
+  state.history = [];
+  state.over = false;
+  state.lastMove = null;
+  state.anim = null;
+  document.getElementById("log").innerHTML = "";
+  render();
+  updateStatus();
+}
+
+function toScreen(r, c) {
+  if (state.flipped) return { x: px(COLS - 1 - c), y: py(ROWS - 1 - r) };
+  return { x: px(c), y: py(r) };
+}
+
+function toBoard(x, y) {
+  let c = Math.round((x - MARGIN) / CELL);
+  let r = Math.round((y - MARGIN) / CELL);
+  if (state.flipped) { c = COLS - 1 - c; r = ROWS - 1 - r; }
+  if (r < 0 || r >= ROWS || c < 0 || c >= COLS) return null;
+  const s = toScreen(r, c);
+  if (Math.hypot(s.x - x, s.y - y) > CELL * 0.55) return null;
+  return { r, c };
+}
+
+const inBoard = (r, c) => r >= 0 && r < ROWS && c >= 0 && c < COLS;
+
+function inPalace(r, c, side) {
+  if (c < 3 || c > 5) return false;
+  return side === RED ? (r >= 7 && r <= 9) : (r >= 0 && r <= 2);
+}
+
+function ownHalf(r, side) {
+  return side === RED ? r >= 5 : r <= 4;
+}
+
+function rawMoves(board, r, c) {
+  const p = board[r][c];
+  if (!p) return [];
+  const out = [];
+  const push = (rr, cc) => {
+    if (!inBoard(rr, cc)) return false;
+    const t = board[rr][cc];
+    if (!t) { out.push({ r: rr, c: cc }); return true; }
+    if (t.side !== p.side) out.push({ r: rr, c: cc });
+    return false;
+  };
+
+  switch (p.type) {
+    case "K": {
+      for (const [dr, dc] of [[1,0],[-1,0],[0,1],[0,-1]]) {
+        const rr = r + dr, cc = c + dc;
+        if (inPalace(rr, cc, p.side)) push(rr, cc);
+      }
+      break;
+    }
+    case "A": {
+      for (const [dr, dc] of [[1,1],[1,-1],[-1,1],[-1,-1]]) {
+        const rr = r + dr, cc = c + dc;
+        if (inPalace(rr, cc, p.side)) push(rr, cc);
+      }
+      break;
+    }
+    case "E": {
+      for (const [dr, dc] of [[2,2],[2,-2],[-2,2],[-2,-2]]) {
+        const rr = r + dr, cc = c + dc;
+        if (!inBoard(rr, cc)) continue;
+        if (!ownHalf(rr, p.side)) continue;
+        if (board[r + dr / 2][c + dc / 2]) continue;
+        push(rr, cc);
+      }
+      break;
+    }
+    case "H": {
+      const jumps = [
+        [-2,-1,-1,0],[-2, 1,-1,0],
+        [ 2,-1, 1,0],[ 2, 1, 1,0],
+        [-1,-2,0,-1],[ 1,-2,0,-1],
+        [-1, 2,0, 1],[ 1, 2,0, 1]
+      ];
+      for (const [dr, dc, lr, lc] of jumps) {
+        if (!inBoard(r + dr, c + dc)) continue;
+        if (board[r + lr][c + lc]) continue;
+        push(r + dr, c + dc);
+      }
+      break;
+    }
+    case "R": {
+      for (const [dr, dc] of [[1,0],[-1,0],[0,1],[0,-1]]) {
+        let rr = r + dr, cc = c + dc;
+        while (inBoard(rr, cc)) {
+          const t = board[rr][cc];
+          if (!t) out.push({ r: rr, c: cc });
+          else {
+            if (t.side !== p.side) out.push({ r: rr, c: cc });
+            break;
+          }
+          rr += dr; cc += dc;
+        }
+      }
+      break;
+    }
+    case "C": {
+      for (const [dr, dc] of [[1,0],[-1,0],[0,1],[0,-1]]) {
+        let rr = r + dr, cc = c + dc, screened = false;
+        while (inBoard(rr, cc)) {
+          const t = board[rr][cc];
+          if (!screened) {
+            if (!t) out.push({ r: rr, c: cc });
+            else screened = true;
+          } else {
+            if (t) {
+              if (t.side !== p.side) out.push({ r: rr, c: cc });
+              break;
+            }
+          }
+          rr += dr; cc += dc;
+        }
+      }
+      break;
+    }
+    case "S": {
+      const fwd = p.side === RED ? -1 : 1;
+      if (inBoard(r + fwd, c)) push(r + fwd, c);
+      const crossed = p.side === RED ? r <= 4 : r >= 5;
+      if (crossed) {
+        if (inBoard(r, c - 1)) push(r, c - 1);
+        if (inBoard(r, c + 1)) push(r, c + 1);
+      }
+      break;
+    }
+  }
+  return out;
+}
+
+function findGeneral(board, side) {
+  for (let r = 0; r < ROWS; r++)
+    for (let c = 0; c < COLS; c++) {
+      const p = board[r][c];
+      if (p && p.side === side && p.type === "K") return { r, c };
+    }
+  return null;
+}
+
+function generalsFacing(board) {
+  const rk = findGeneral(board, RED);
+  const bk = findGeneral(board, BLACK);
+  if (!rk || !bk || rk.c !== bk.c) return false;
+  const lo = Math.min(rk.r, bk.r), hi = Math.max(rk.r, bk.r);
+  for (let r = lo + 1; r < hi; r++) if (board[r][rk.c]) return false;
+  return true;
+}
+
+function inCheck(board, side) {
+  const g = findGeneral(board, side);
+  if (!g) return true;
+  const enemy = side === RED ? BLACK : RED;
+  if (generalsFacing(board)) return true;
+  for (let r = 0; r < ROWS; r++)
+    for (let c = 0; c < COLS; c++) {
+      const p = board[r][c];
+      if (!p || p.side !== enemy) continue;
+      for (const m of rawMoves(board, r, c))
+        if (m.r === g.r && m.c === g.c) return true;
+    }
+  return false;
+}
+
+function applyMove(board, from, to) {
+  const nb = cloneBoard(board);
+  nb[to.r][to.c] = nb[from.r][from.c];
+  nb[from.r][from.c] = null;
+  return nb;
+}
+
+function legalMoves(board, r, c) {
+  const p = board[r][c];
+  if (!p) return [];
+  return rawMoves(board, r, c).filter(m => {
+    const nb = applyMove(board, { r, c }, m);
+    return !inCheck(nb, p.side);
+  });
+}
+
+function allLegalMoves(board, side) {
+  const out = [];
+  for (let r = 0; r < ROWS; r++)
+    for (let c = 0; c < COLS; c++) {
+      const p = board[r][c];
+      if (!p || p.side !== side) continue;
+      for (const m of legalMoves(board, r, c)) out.push({ from: { r, c }, to: m });
+    }
+  return out;
+}
+
+const VALUE = { K: 0, R: 600, C: 285, H: 270, A: 120, E: 120, S: 60 };
+
+function positional(p, r, c) {
+  let s = 0;
+  const centre = 4 - Math.abs(c - 4);
+  if (p.type === "S") {
+    const adv = p.side === RED ? (9 - r) : r;
+    s += adv * 8 + centre * 3;
+  } else if (p.type === "H") s += centre * 5;
+  else if (p.type === "C") s += centre * 3;
+  else if (p.type === "R") s += centre * 2;
+  return s;
+}
+
+function evaluate(board, side) {
+  let score = 0;
+  for (let r = 0; r < ROWS; r++)
+    for (let c = 0; c < COLS; c++) {
+      const p = board[r][c];
+      if (!p) continue;
+      const v = VALUE[p.type] + positional(p, r, c);
+      score += (p.side === side ? v : -v);
+    }
+  return score;
+}
+
+function orderMoves(board, moves) {
+  return moves.slice().sort((a, b) => {
+    const ta = board[a.to.r][a.to.c], tb = board[b.to.r][b.to.c];
+    return (tb ? VALUE[tb.type] : 0) - (ta ? VALUE[ta.type] : 0);
+  });
+}
+
+function negamax(board, side, depth, alpha, beta, rootSide) {
+  if (depth === 0) {
+    const e = evaluate(board, rootSide);
+    return rootSide === side ? e : -e;
+  }
+  const moves = orderMoves(board, allLegalMoves(board, side));
+  if (moves.length === 0) return -100000 - depth * 100;
+  let best = -Infinity;
+  for (const mv of moves) {
+    const nb = applyMove(board, mv.from, mv.to);
+    const score = -negamax(nb, side === RED ? BLACK : RED, depth - 1, -beta, -alpha, rootSide);
+    if (score > best) best = score;
+    if (best > alpha) alpha = best;
+    if (alpha >= beta) break;
+  }
+  return best;
+}
+
+function chooseAIMove(board, side, depth) {
+  const moves = orderMoves(board, allLegalMoves(board, side));
+  if (!moves.length) return null;
+  let best = null, bestScore = -Infinity, alpha = -Infinity;
+  for (const mv of moves) {
+    const nb = applyMove(board, mv.from, mv.to);
+    const score = -negamax(nb, side === RED ? BLACK : RED, depth - 1, -Infinity, -alpha, side);
+    if (score > bestScore || (score === bestScore && Math.random() < 0.3)) {
+      bestScore = score; best = mv;
+    }
+    if (score > alpha) alpha = score;
+  }
+  return best;
+}
+
+const canvas = document.getElementById("board");
+const ctx = canvas.getContext("2d");
+
+function resizeCanvas() {
+  const availW = Math.min(window.innerWidth - 32, 620);
+  const availH = window.innerHeight - 240;
+  const scale = Math.min(availW / W, Math.max(availH, 320) / H, 1.15);
+  const dpr = window.devicePixelRatio || 1;
+
+  canvas.width = Math.round(W * scale * dpr);
+  canvas.height = Math.round(H * scale * dpr);
+  canvas.style.width = Math.round(W * scale) + "px";
+  canvas.style.height = Math.round(H * scale) + "px";
+
+  canvas._scale = scale;
+  ctx.setTransform(scale * dpr, 0, 0, scale * dpr, 0, 0);
+  render();
+}
+
+function render() {
+  ctx.clearRect(0, 0, W, H);
+  const g = ctx.createLinearGradient(0, 0, W, H);
+  g.addColorStop(0, "#e8c88f");
+  g.addColorStop(0.5, "#dcb877");
+  g.addColorStop(1, "#cfa963");
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+  drawGrid();
+  drawHighlights();
+  drawPieces();
+}
+
+function drawGrid() {
+  ctx.save();
+  ctx.strokeStyle = "#6b4a1f";
+  ctx.lineWidth = 1.6;
+  ctx.lineCap = "round";
+
+  const x0 = MARGIN, x1 = MARGIN + CELL * (COLS - 1);
+  const y0 = MARGIN, y1 = MARGIN + CELL * (ROWS - 1);
+
+  for (let r = 0; r < ROWS; r++) {
+    ctx.beginPath();
+    ctx.moveTo(x0, py(r));
+    ctx.lineTo(x1, py(r));
+    ctx.stroke();
+  }
+
+  for (let c = 0; c < COLS; c++) {
+    ctx.beginPath();
+    if (c === 0 || c === COLS - 1) {
+      ctx.moveTo(px(c), y0);
+      ctx.lineTo(px(c), y1);
+    } else {
+      ctx.moveTo(px(c), y0);
+      ctx.lineTo(px(c), py(4));
+      ctx.moveTo(px(c), py(5));
+      ctx.lineTo(px(c), y1);
+    }
+    ctx.stroke();
+  }
+
+  ctx.beginPath();
+  ctx.moveTo(px(3), py(0)); ctx.lineTo(px(5), py(2));
+  ctx.moveTo(px(5), py(0)); ctx.lineTo(px(3), py(2));
+  ctx.moveTo(px(3), py(7)); ctx.lineTo(px(5), py(9));
+  ctx.moveTo(px(5), py(7)); ctx.lineTo(px(3), py(9));
+  ctx.stroke();
+
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = "#5a3d18";
+  ctx.strokeRect(x0 - 7, y0 - 7, (x1 - x0) + 14, (y1 - y0) + 14);
+
+  ctx.fillStyle = "rgba(90,61,24,.62)";
+  ctx.font = "italic 22px Georgia, serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  const midY = (py(4) + py(5)) / 2;
+  ctx.fillText("楚 河", px(2), midY);
+  ctx.fillText("漢 界", px(6), midY);
+  ctx.restore();
+}
+
+function drawHighlights() {
+  if (state.lastMove) {
+    for (const sq of [state.lastMove.from, state.lastMove.to]) {
+      const s = toScreen(sq.r, sq.c);
+      ctx.save();
+      ctx.strokeStyle = "rgba(60,120,255,.55)";
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.arc(s.x, s.y, R + 4, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  if (state.selected) {
+    const s = toScreen(state.selected.r, state.selected.c);
+    ctx.save();
+    ctx.strokeStyle = "#1f6feb";
+    ctx.lineWidth = 3.5;
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, R + 5, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  for (const m of state.moves) {
+    const s = toScreen(m.r, m.c);
+    const occupied = state.board[m.r][m.c];
+    ctx.save();
+    if (occupied) {
+      ctx.strokeStyle = "rgba(220,40,40,.85)";
+      ctx.lineWidth = 3.5;
+      ctx.beginPath();
+      ctx.arc(s.x, s.y, R + 5, 0, Math.PI * 2);
+      ctx.stroke();
+    } else {
+      ctx.fillStyle = "rgba(31,111,235,.55)";
+      ctx.beginPath();
+      ctx.arc(s.x, s.y, 8, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  if (!state.over && inCheck(state.board, state.turn)) {
+    const g = findGeneral(state.board, state.turn);
+    if (g) {
+      const s = toScreen(g.r, g.c);
+      ctx.save();
+      ctx.strokeStyle = "#ff2d2d";
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.arc(s.x, s.y, R + 7, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+}
+
+function drawPieces() {
+  for (let r = 0; r < ROWS; r++)
+    for (let c = 0; c < COLS; c++) {
+      const p = state.board[r][c];
+      if (!p) continue;
+      if (state.anim && state.anim.from.r === r && state.anim.from.c === c) continue;
+      const s = toScreen(r, c);
+      drawPiece(s.x, s.y, p, R);
+    }
+  if (state.anim) {
+    const a = state.anim;
+    const s0 = toScreen(a.from.r, a.from.c);
+    const s1 = toScreen(a.to.r, a.to.c);
+    const t = a.t;
+    const e = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+    drawPiece(s0.x + (s1.x - s0.x) * e, s0.y + (s1.y - s0.y) * e, a.piece,
+              R * (1 + 0.08 * Math.sin(Math.PI * t)));
+  }
+}
+
+function drawPiece(x, y, p, radius) {
+  const isRed = p.side === RED;
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(x + 1.5, y + 2.5, radius, 0, Math.PI * 2);
+  ctx.fillStyle = "rgba(60,35,10,.35)";
+  ctx.fill();
+
+  const grad = ctx.createRadialGradient(x - radius * .35, y - radius * .4, radius * .15, x, y, radius);
+  grad.addColorStop(0, "#fffaf0");
+  grad.addColorStop(0.75, "#f3e2c0");
+  grad.addColorStop(1, "#dcc59a");
+  ctx.beginPath();
+  ctx.arc(x, y, radius, 0, Math.PI * 2);
+  ctx.fillStyle = grad;
+  ctx.fill();
+
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = isRed ? "#b8231c" : "#22201d";
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.arc(x, y, radius - 4.5, 0, Math.PI * 2);
+  ctx.lineWidth = 1.2;
+  ctx.strokeStyle = isRed ? "rgba(184,35,28,.65)" : "rgba(34,32,29,.6)";
+  ctx.stroke();
+
+  ctx.fillStyle = isRed ? "#b8231c" : "#22201d";
+  ctx.font = "bold " + Math.round(radius * 1.22) + 'px "Songti SC","SimSun","MS Mincho",serif';
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(GLYPH[p.side + p.type], x, y + radius * 0.06);
+  ctx.restore();
+}
+
+let animFrame = null;
+function startAnim(from, to, piece, onDone) {
+  state.anim = { from, to, piece, t: 0 };
+  const start = performance.now();
+  const DUR = 170;
+  const step = now => {
+    const t = Math.min(1, (now - start) / DUR);
+    state.anim.t = t;
+    render();
+    if (t < 1) {
+      animFrame = requestAnimationFrame(step);
+    } else {
+      state.anim = null;
+      cancelAnimationFrame(animFrame);
+      if (onDone) onDone();
+      render();
+    }
+  };
+  animFrame = requestAnimationFrame(step);
+}
+
+function updateStatus() {
+  const el = document.getElementById("status");
+  el.className = "";
+  if (state.over) { el.textContent = state.over; return; }
+  const sideName = state.turn === RED ? "Red" : "Black";
+  el.className = state.turn === RED ? "red" : "black";
+  let txt = sideName + " to move";
+  if (inCheck(state.board, state.turn)) txt += " — CHECK!";
+  if (state.mode === 1 && state.turn !== state.humanSide) txt = "Computer thinking…";
+  el.textContent = txt;
+}
+
+function logMsg(text) {
+  const el = document.getElementById("log");
+  el.innerHTML += text + "<br>";
+  el.scrollTop = el.scrollHeight;
+}
+
+function endGame(winnerSide) {
+  state.over = (winnerSide === RED ? "Red" : "Black") + " wins by checkmate!";
+}
+
+function makeMove(from, to) {
+  const piece = state.board[from.r][from.c];
+  const captured = state.board[to.r][to.c];
+
+  state.history.push({ board: cloneBoard(state.board), turn: state.turn, lastMove: state.lastMove });
+  state.selected = null;
+  state.moves = [];
+
+  startAnim(from, to, piece, () => {
+    state.board = applyMove(state.board, from, to);
+    state.lastMove = { from, to };
+    state.turn = state.turn === RED ? BLACK : RED;
+
+    const desc = (piece.side === RED ? "Red " : "Blk ") + GLYPH[piece.side + piece.type] + " " +
+      String.fromCharCode(97 + from.c) + (9 - from.r) + "→" +
+      String.fromCharCode(97 + to.c) + (9 - to.r) +
+      (captured ? " x" + GLYPH[captured.side + captured.type] : "");
+    logMsg(desc);
+
+    if (allLegalMoves(state.board, state.turn).length === 0) {
+      endGame(piece.side);
+      updateStatus();
+      render();
+      return;
+    }
+    updateStatus();
+    render();
+    if (state.mode === 1 && state.turn !== state.humanSide) scheduleAI();
+  });
+}
+
+let aiTimer = null;
+function scheduleAI() {
+  clearTimeout(aiTimer);
+  aiTimer = setTimeout(() => {
+    if (state.over || state.anim) return;
+    const mv = chooseAIMove(state.board, state.turn, 3);
+    if (!mv) return;
+    makeMove(mv.from, mv.to);
+  }, 220);
+}
+
+function onPointer(e) {
+  if (state.over || state.anim) return;
+  if (state.mode === 1 && state.turn !== state.humanSide) return;
+
+  const rect = canvas.getBoundingClientRect();
+  const scale = canvas._scale || 1;
+  const x = (e.clientX - rect.left) / scale;
+  const y = (e.clientY - rect.top) / scale;
+  const sq = toBoard(x, y);
+  if (!sq) { clearSelection(); return; }
+
+  const { r, c } = sq;
+  const piece = state.board[r][c];
+
+  if (state.selected && state.moves.some(m => m.r === r && m.c === c)) {
+    makeMove(state.selected, { r, c });
+    return;
+  }
+
+  if (piece && piece.side === state.turn) {
+    state.selected = { r, c };
+    state.moves = legalMoves(state.board, r, c);
+  } else {
+    clearSelection();
+    return;
+  }
+  render();
+}
+
+function clearSelection() {
+  state.selected = null;
+  state.moves = [];
+  render();
+}
+
+canvas.addEventListener("pointerdown", e => { e.preventDefault(); onPointer(e); });
+
+function setMode(m) {
+  state.mode = m;
+  document.getElementById("mode1").classList.toggle("active", m === 1);
+  document.getElementById("mode2").classList.toggle("active", m === 2);
+  resetGame();
+  if (m === 1 && state.turn !== state.humanSide) scheduleAI();
+}
+
+document.getElementById("mode1").onclick = () => setMode(1);
+document.getElementById("mode2").onclick = () => setMode(2);
+
+document.getElementById("newgame").onclick = () => {
+  resetGame();
+  if (state.mode === 1 && state.turn !== state.humanSide) scheduleAI();
+};
+
+document.getElementById("undo").onclick = () => {
+  if (state.anim || state.history.length === 0) return;
+  clearTimeout(aiTimer);
+  const steps = state.mode === 1 && state.history.length >= 2 ? 2 : 1;
+  for (let i = 0; i < steps && state.history.length; i++) {
+    const h = state.history.pop();
+    state.board = h.board;
+    state.turn = h.turn;
+    state.lastMove = h.lastMove;
+  }
+  state.over = false;
+  state.selected = null;
+  state.moves = [];
+  updateStatus();
+  render();
+};
+
+document.getElementById("flip").onclick = () => {
+  state.flipped = !state.flipped;
+  state.selected = null;
+  state.moves = [];
+  render();
+};
+
+window.addEventListener("resize", resizeCanvas);
+
+resetGame();
+resizeCanvas();
+
+})();
+</script>
+</body>
+</html>
+```
+
+I can't hand you a file directly from this chat, but the block above is the whole game — save it like this:
+
+1. Open **Notepad** (Windows) or **TextEdit** (Mac, in plain-text mode), or any code editor.
+2. Paste the entire block, starting at `<!DOCTYPE html>` and ending at `</html>`.
+3. Save as `xiangqi.html` — make sure the extension is `.html`, not `.txt`.
+4. Double-click the file; it opens and plays in your browser, offline, with no dependencies.
+
+It's one self-contained file (canvas drawing, rules engine, AI, and UI all inline), so it works when emailed, moved to a USB stick, or hosted anywhere as-is.
